@@ -8,12 +8,13 @@ from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes.arm_pass_utils import insert_q_dq_pair
 from executorch.backends.arm._passes.convert_to_clamp_pass import ConvertToClampPass
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     FoldAndAnnotateQParamsPass,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
-from executorch.backends.arm.constants import QUANT_PER_TENSOR_OP
+from executorch.backends.arm.constants import DQ_OPS, QUANT_PER_TENSOR_OP
 from executorch.backends.transforms.remove_getitem_op import RemoveGetItemPass
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -28,33 +29,38 @@ class FuseQuantizedActivationPass(ArmPass):
     }
 
     @staticmethod
-    def _is_fuseable_quantized_activation(node: Node):
-        """Fuse activations that have a 0 lower bound."""
-        is_fuseable = node.target == exir_ops.edge.aten.relu.default
-        if node.target == exir_ops.edge.aten.hardtanh.default:
-            min_val = node.args[1]
-            is_fuseable = min_val == 0
-
-        is_quantized = (
-            len(node.users) == 1
-            # qmin is an int argument; only copy scalar zero points into it.
-            and next(iter(node.users)).target == QUANT_PER_TENSOR_OP
+    def _is_quantized_activation(node: Node) -> bool:
+        """Check for a 0-min activation with scalar per-tensor qparams."""
+        is_zero_min_activation = node.target == exir_ops.edge.aten.relu.default or (
+            node.target == exir_ops.edge.aten.hardtanh.default and node.args[1] == 0
         )
-        if is_fuseable and is_quantized:
-            quant_node = next(iter(node.users))
-            quant_args = QuantArgs.from_operator(quant_node.target, quant_node.args)
-            if quant_args.per_channel:
-                return False
-            if node.target == exir_ops.edge.aten.hardtanh.default:
-                max_val = node.args[2]
-                return quant_args.quantize_value(max_val).item() == quant_args.qmax
-            return True
-        return False
+        if not is_zero_min_activation or len(node.users) != 1:
+            return False
+
+        quant_node = next(iter(node.users))
+        if quant_node.target != QUANT_PER_TENSOR_OP:
+            return False
+
+        quant_args = QuantArgs.from_operator(quant_node.target, quant_node.args)
+        return not quant_args.per_channel
 
     @staticmethod
-    def _set_quant_qmin_to_zp(quant_node: Node):
+    def _is_fuseable_quantized_activation(node: Node):
+        """Fuse activations that have a 0 lower bound and are quantized with a
+        qmin zero point, so that the producer's output RESCALE, which saturates
+        at qmin, applies them.
+        """
+        if not FuseQuantizedActivationPass._is_quantized_activation(node):
+            return False
+
+        quant_node = next(iter(node.users))
         quant_args = QuantArgs.from_operator(quant_node.target, quant_node.args)
-        quant_node.update_arg(3, quant_args.zp)
+        if quant_args.zp != quant_args.qmin:
+            return False
+        if node.target == exir_ops.edge.aten.hardtanh.default:
+            max_val = node.args[2]
+            return quant_args.quantize_value(max_val).item() == quant_args.qmax
+        return True
 
     @staticmethod
     def _is_fuseable_input(node: Node):
@@ -67,24 +73,41 @@ class FuseQuantizedActivationPass(ArmPass):
             and len(node.users) == 1
         )
 
+    @staticmethod
+    def _has_quantized_producer(node: Node) -> bool:
+        return FoldAndAnnotateQParamsPass.is_foldable(node) or (
+            bool(node.all_input_nodes)
+            and all(inp.target in DQ_OPS for inp in node.all_input_nodes)
+        )
+
     def call(self, graph_module: torch.fx.GraphModule):
         modified = False
-        for node in graph_module.graph.nodes:
+        for node in list(graph_module.graph.nodes):
             if node.op != "call_function":
                 continue
 
-            if not FuseQuantizedActivationPass._is_fuseable_quantized_activation(node):
+            if not FuseQuantizedActivationPass._is_quantized_activation(node):
                 continue
 
             input_node = node.args[0]
-            if not FuseQuantizedActivationPass._is_fuseable_input(input_node):
+            if not isinstance(
+                input_node, Node
+            ) or not FuseQuantizedActivationPass._is_fuseable_input(input_node):
                 continue
 
-            quant_node = next(iter(node.users))
-            FuseQuantizedActivationPass._set_quant_qmin_to_zp(quant_node)
-            node.replace_all_uses_with(input_node)
-            graph_module.graph.erase_node(node)
-            modified = True
+            if FuseQuantizedActivationPass._is_fuseable_quantized_activation(node):
+                node.replace_all_uses_with(input_node)
+                graph_module.graph.erase_node(node)
+                modified = True
+            elif FuseQuantizedActivationPass._has_quantized_producer(input_node):
+                quant_node = next(iter(node.users))
+                insert_q_dq_pair(
+                    graph_module.graph,
+                    input_node,
+                    quant_node.args[1:],
+                    from_node=input_node,
+                )
+                modified = True
 
         if modified:
             graph_module.recompile()

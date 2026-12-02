@@ -16,6 +16,7 @@ from executorch.backends.arm.operator_support.tosa_supported_operators import (
     _can_handle_int64_operands,
     CheckFPComparisonInputs,
     CheckKnownUnsupportedTOSASemantics,
+    CheckProperQuantization,
 )
 from executorch.backends.arm.operator_support.where_support import WhereSupported
 from executorch.backends.arm.tosa import TosaSpecification
@@ -411,3 +412,52 @@ def test_tosa_symbolic_scalar_boundaries(boundary, caplog) -> None:
     assert bool(result.partition_tags) is (boundary == "internal")
     if boundary != "internal":
         assert "Partition has unsupported scalar" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("producer_quantized", "zp", "activation_target", "activation_args", "expected"),
+    (
+        (True, -128, exir_ops.edge.aten.relu.default, (), True),
+        (True, -3, exir_ops.edge.aten.relu.default, (), True),
+        (True, -3, exir_ops.edge.aten.hardtanh.default, (0.0, 6.0), True),
+        (False, -3, exir_ops.edge.aten.relu.default, (), False),
+    ),
+)
+def test_check_proper_quantization_conv_activation_pair(
+    producer_quantized: bool,
+    zp: int,
+    activation_target,
+    activation_args: tuple,
+    expected: bool,
+) -> None:
+    graph = torch.fx.Graph()
+    if producer_quantized:
+        x_int = _placeholder(graph, "x_int", (1, 4, 8, 8), torch.int8)
+        w_int = _placeholder(graph, "w_int", (4, 4, 1, 1), torch.int8)
+        x = graph.call_function(
+            exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            (x_int, 0.1, 0, -128, 127, torch.int8),
+        )
+        x.meta["val"] = _fake_tensor((1, 4, 8, 8))
+        w = graph.call_function(
+            exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            (w_int, 0.1, 0, -128, 127, torch.int8),
+        )
+        w.meta["val"] = _fake_tensor((4, 4, 1, 1))
+    else:
+        x = _placeholder(graph, "x", (1, 4, 8, 8))
+        w = _placeholder(graph, "w", (4, 4, 1, 1))
+
+    conv = graph.call_function(exir_ops.edge.aten.convolution.default, (x, w))
+    conv.meta["val"] = _fake_tensor((1, 4, 8, 8))
+    activation = graph.call_function(activation_target, (conv, *activation_args))
+    activation.meta["val"] = _fake_tensor((1, 4, 8, 8))
+    quant = graph.call_function(
+        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        (activation, 0.1, zp, -128, 127, torch.int8),
+    )
+    quant.meta["val"] = _fake_tensor((1, 4, 8, 8), torch.int8)
+
+    checker = CheckProperQuantization(WhyNoPartitionReporter())
+    assert checker.is_node_supported({}, conv) is expected
+    assert checker.is_node_supported({}, activation) is expected
